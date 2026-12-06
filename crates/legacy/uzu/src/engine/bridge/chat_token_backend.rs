@@ -129,7 +129,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         } = config;
         let token_limit = config.token_limit.map(|count| count as usize);
 
-        let grammar = if let Some(grammar_config) = config.grammar {
+        let grammar = if config.grammar.is_some() || config.thinking_budget.is_some() {
             let trigger_token_sequence =
                 grammar_trigger_token_sequence(grammar_trigger.as_deref(), self.model.tokenizer());
             let trigger_token_sequence = grammar_trigger_token_sequence_for_prompt(
@@ -137,14 +137,69 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 &input.tokens,
                 self.model.tokenizer(),
             );
-            match get_grammar(grammar_config, self.model.tokenizer(), &self.stop_token_ids, trigger_token_sequence) {
-                Ok(grammar) => Some(grammar),
-                Err(err) => {
+            let mut grammar = if let Some(grammar_config) = config.grammar {
+                match get_grammar(
+                    grammar_config,
+                    self.model.tokenizer(),
+                    &self.stop_token_ids,
+                    trigger_token_sequence.clone(),
+                ) {
+                    Ok(grammar) => Some(grammar),
+                    Err(err) => {
+                        return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
+                            message: err.to_string(),
+                        })));
+                    },
+                }
+            } else {
+                None
+            };
+
+            if let Some(thinking_budget) = config.thinking_budget {
+                let Some(end_sequence) = trigger_token_sequence else {
                     return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
-                        message: err.to_string(),
+                        message: "thinking_budget requires an active thinking transition".to_string(),
                     })));
-                },
+                };
+                // The 0.7.10 renderer, rather than LanguageModel, owns the
+                // transition marker. This experimental port targets </think>
+                // models; other model-specific channel protocols need tests.
+                let Some(end_tag) = grammar_trigger.as_deref().filter(|tag| *tag == "</think>") else {
+                    return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
+                        message: "thinking_budget currently requires the </think> transition".to_string(),
+                    })));
+                };
+                let forced_sequence = match self.model.tokenizer().encode(format!("\n{end_tag}\n\n"), false) {
+                    Ok(encoding) if !encoding.is_empty() => {
+                        encoding.get_ids().iter().copied().map(u64::from).collect::<Vec<_>>()
+                    },
+                    Ok(_) => {
+                        return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
+                            message: "the end-of-thinking transition encodes to no tokens".to_string(),
+                        })));
+                    },
+                    Err(err) => {
+                        return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
+                            message: format!("failed to encode the end-of-thinking transition: {err}"),
+                        })));
+                    },
+                };
+                grammar = Some(match grammar {
+                    Some(grammar) => grammar.with_thinking_budget(
+                        thinking_budget as usize,
+                        self.model.tokenizer(),
+                        end_sequence,
+                        forced_sequence,
+                    ),
+                    None => uzu_engine::engine::language_model::grammar::Grammar::thinking_budget(
+                        thinking_budget as usize,
+                        self.model.tokenizer(),
+                        end_sequence,
+                        forced_sequence,
+                    ),
+                });
             }
+            grammar
         } else {
             None
         };

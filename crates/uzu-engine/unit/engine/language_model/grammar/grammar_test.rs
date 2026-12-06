@@ -95,3 +95,39 @@ fn invalid_grammars_preserve_compilation_errors() {
         assert!(std::error::Error::source(&error).is_some());
     }
 }
+
+#[uzu_test]
+fn thinking_budget_forces_transition_and_preserves_response_grammar_on_rollback() {
+    let vocab = ["a", "b", "ab", "{", "}", "[", "]", "<eos>", "<unk>"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, token)| (token.to_string(), id as u32))
+        .collect();
+    let tokenizer = Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap());
+    let mut grammar = Grammar::new(&GrammarConfig::regex("ab".into(), false), &tokenizer, Some(vec![5]), Some(&[7]))
+        .unwrap()
+        .with_thinking_budget(1, &tokenizer, vec![5], vec![5, 6]);
+    let mut mask = [0u32; 2];
+    assert!(!grammar.next_bitmask(&mut mask));
+    grammar.accept_token(0).unwrap();
+    assert!(grammar.next_bitmask(&mut mask));
+    assert_eq!(mask, [1 << 5, 0]);
+    assert!(matches!(grammar.accept_token(1), Err(GrammarError::GrammarReject)));
+    grammar.accept_token(5).unwrap();
+    assert!(grammar.next_bitmask(&mut mask));
+    assert_eq!(mask, [1 << 6, 0]);
+    grammar.accept_token(6).unwrap();
+    // Forced whitespace/protocol tokens never entered the response matcher.
+    grammar.rollback(1);
+    assert!(grammar.next_bitmask(&mut mask));
+    assert_eq!(mask, [1 << 6, 0]);
+    grammar.accept_token(6).unwrap();
+    assert!(grammar.next_bitmask(&mut mask));
+    assert_eq!(mask, [0b101, 0]);
+    grammar.accept_token(2).unwrap();
+    assert!(grammar.is_terminated());
+    grammar.rollback(2);
+    assert!(!grammar.is_terminated());
+    assert!(grammar.next_bitmask(&mut mask));
+    assert_eq!(mask, [1 << 6, 0]);
+}
